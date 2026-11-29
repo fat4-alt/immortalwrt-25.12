@@ -201,6 +201,12 @@ cp -f "$S"/firewall/firewall3/001-sonic-fullcone.patch \
 # fullcone6 不写：sonic 从 zone.fullcone 派生 zone.fullcone6，defaults 里
 # 没有 fullcone6 这个 option，写了只会被 fw4 当未知项警告。
 # 这样编译期就定了，不依赖首启任何脚本。
+#
+# 另外显式列出 fullcone_proto 的 5 个协议。sonic 的语义是「留空 = 全部」，
+# 留空时规则本来就是 tcp/udp/33/132/136 五个（见 README），但 LuCI 的
+# MultiValue 在留空时只显示 placeholder，看起来像没启用。写成 5 行 list
+# 后界面 5 个框都勾上，规则完全等价（fw4.parse_protocol 的 default 分支
+# 会原样保留 udplite/sctp/dccp 名字，再由 l4proto 转成协议号）。
 cat > package/network/config/firewall4/patches/002-sonic-fullcone-default-on.patch <<'PATCH'
 From: local
 Subject: [PATCH] firewall4: keep SFO/HFO defaults and enable SONiC fullcone
@@ -213,7 +219,8 @@ both offload options to 0), disabling HFO and WED.
 
 Restore SFO/HFO verbatim, drop fullcone6 (SONiC derives zone.fullcone6
 from zone.fullcone and does not parse a defaults.fullcone6 option), and
-add the SONiC two-level gate: defaults.fullcone plus wan zone fullcone.
+add the SONiC two-level gate. fullcone_proto lists all five protocols so
+LuCI shows them checked; equivalent to leaving the list empty.
 
 --- a/root/etc/config/firewall
 +++ b/root/etc/config/firewall
@@ -227,15 +234,172 @@ add the SONiC two-level gate: defaults.fullcone plus wan zone fullcone.
  # Uncomment this line to disable ipv6 rules
  #	option disable_ipv6	1
  
-@@ -21,6 +24,7 @@
+@@ -21,6 +24,12 @@
  	option output		ACCEPT
  	option forward		DROP
  	option masq		1
 +	option fullcone		1
++	list fullcone_proto 'tcp'
++	list fullcone_proto 'udp'
++	list fullcone_proto 'udplite'
++	list fullcone_proto 'sctp'
++	list fullcone_proto 'dccp'
  	option mtu_fix		1
  
  config forwarding
 PATCH
+
+# ---- 2b. LuCI 界面：sonic fullcone 总开关 + 5 协议选择 -----------------
+# 根因：ImmortalWrt 的 zones.js 把 fullcone 开关包在
+#     if (L.hasSystemFeature('fullcone')) { ... }
+# 里。这个 feature 由 rpcd 探测「独立的 kmod-nft-fullcone」得出；sonic 把
+# fullcone 表达式编进 nft_masq.ko，没有独立模块，探测失败 → 整块被隐藏
+# （里面还带一个 sonic 不认的 fullcone6）。所以单纯叠加 sonic 官方 LuCI
+# 补丁不够，必须先移除这段条件块。下面这份适配补丁做三件事：
+#   1. 无条件的 sonic 全局总开关（替换条件块，去掉 fullcone6）
+#   2. zone 编辑页的 "Fullcone NAT" 复选框（仅 masq=1 时显示）
+#   3. 高级标签的 "Fullcone protocols" 五协议多选
+#
+# 时序难点：workflow 里 ./diy.sh 在 ./scripts/feeds update -a 之前执行，
+# feeds/luci 此时还不存在；直接把补丁预置进去会被 update 的 git clone
+# 覆盖。做法：clone luci 到独立目录 .sonic-luci，把 feeds.conf.default
+# 的 luci 行改成 src-link 指向它。feeds update -a 对 src-link 只做
+# 「rm -rf feeds/luci + ln -s」，绝不改动源目录；feeds install -a 照常
+# 建立符号链接，OpenWrt 构建时自动应用包目录下 patches/*.patch。
+LUCI_LOCAL="$(pwd)/.sonic-luci"
+if [ ! -d "$LUCI_LOCAL/.git" ]; then
+    echo "[sonic] clone luci feed for firewall UI ..."
+    git clone --depth 1 --single-branch -b openwrt-25.12 \
+        https://github.com/immortalwrt/luci.git "$LUCI_LOCAL"
+fi
+
+LUCI_FW="$LUCI_LOCAL/applications/luci-app-firewall"
+ZONES_JS="$LUCI_FW/htdocs/luci-static/resources/view/firewall/zones.js"
+[ -f "$ZONES_JS" ] || { echo "[sonic] luci zones.js not found" >&2; exit 1; }
+
+# 与原 diy.sh 顶部一致：主题换 bootstrap（clone 之后文件才存在）
+if [ -f "$LUCI_LOCAL/collections/luci/Makefile" ]; then
+    sed -i 's/luci-theme-argon/luci-theme-bootstrap/g' "$LUCI_LOCAL/collections/luci/Makefile"
+fi
+
+mkdir -p "$LUCI_FW/patches"
+cat > "$LUCI_FW/patches/001-add-fullcone-options.patch" <<'LUCI_PATCH'
+From: openwrt-sonic-fullcone contributors (adapted for ImmortalWrt)
+Subject: [PATCH] luci-app-firewall: add SONiC fullcone NAT options
+
+ImmortalWrt gates its fullcone switch behind L.hasSystemFeature('fullcone'),
+which is derived from a standalone kmod-nft-fullcone. SONiC fullcone lives in
+nft_masq.ko, so the feature probe fails and the whole block (including the
+unsupported fullcone6 option) is hidden. Replace it with an unconditional
+SONiC global gate and add per-zone fullcone plus a five-protocol selector.
+
+--- a/htdocs/luci-static/resources/view/firewall/zones.js
++++ b/htdocs/luci-static/resources/view/firewall/zones.js
+@@ -55,11 +55,11 @@
+ 		};
+ 
+ 		o = s.option(form.Flag, 'drop_invalid', _('Drop invalid packets'));
+-		if (L.hasSystemFeature('fullcone')) {
+-			o = s.option(form.Flag, 'fullcone', _('Enable FullCone NAT'));
+-			if (fw4)
+-				o = s.option(form.Flag, 'fullcone6', _('Enable FullCone NAT6'));
+-		}
++		o = s.option(form.Flag, 'fullcone', _('Fullcone NAT'),
++			_('Global gate for SONiC-style fullcone NAT. When enabled, each zone can individually activate fullcone in its settings.'));
++		o.default = '0';
++		o.rmempty = true;
++		o.optional = true;
+ 
+ 		let p = [
+ 			s.option(form.ListValue, 'input', _('Input')),
+@@ -181,6 +181,12 @@
+ 			return null;
+ 		};
+ 
++		o = s.taboption('general', form.Flag, 'fullcone', _('Fullcone NAT'),
++			_('Enable fullcone NAT for this zone. Requires the global Fullcone NAT gate to be enabled in General Settings. ' +
++			  'Use "Fullcone protocols" in Advanced Settings to restrict scope.'));
++		o.editable = true;
++		o.depends('masq', '1');
++
+ 		o = s.taboption('general', form.Flag, 'mtu_fix', _('MSS clamping'));
+ 		o.modalonly = true;
+ 
+@@ -283,6 +289,25 @@
+ 		o.placeholder = '0.0.0.0/0';
+ 		o.modalonly = true;
+ 
++		o = s.taboption('advanced', form.MultiValue, 'fullcone_proto',
++			_('Fullcone protocols'),
++			_('Restrict fullcone NAT to these protocols; when empty, all of them use fullcone. ' +
++			  'Other protocols always use ordinary masquerading. ' +
++			  'UDP-Lite, SCTP and DCCP also need kernel connection tracking support, which OpenWrt does not enable by default. ' +
++			  'Recommended: select only UDP for gaming/P2P use cases.') +
++			' 默认：TCP / UDP / UDP-Lite / SCTP / DCCP 五个协议全部启用。');
++		o.value('tcp', _('TCP'));
++		o.value('udp', _('UDP'));
++		o.value('udplite', _('UDP-Lite'));
++		o.value('sctp', _('SCTP'));
++		o.value('dccp', _('DCCP'));
++		o.depends('fullcone', '1');
++		o.modalonly = true;
++		o.optional = true;
++		o.placeholder = _('All of the above');
++		o.display_size = 5;
++		o.delimiter = ' ';
++
+ 		o = s.taboption('conntrack', form.Flag, 'masq_allow_invalid', _('Allow "invalid" traffic'), _('Do not install extra rules to reject forwarded traffic with conntrack state <em>invalid</em>. This may be required for complex asymmetric route setups.'));
+ 		o.modalonly = true;
+ 
+LUCI_PATCH
+
+# 中文翻译：po 不进 build_dir，quilt 补丁对它无效，直接追加（幂等）
+ZH_PO="$LUCI_FW/po/zh_Hans/firewall.po"
+if [ -f "$ZH_PO" ]; then
+    sed -i '/^# BEGIN openwrt-sonic-fullcone$/,/^# END openwrt-sonic-fullcone$/d' "$ZH_PO"
+    cat >> "$ZH_PO" <<'PO'
+# BEGIN openwrt-sonic-fullcone
+msgid "Fullcone NAT"
+msgstr "全锥形 NAT"
+
+msgid "Global gate for SONiC-style fullcone NAT. When enabled, each zone can individually activate fullcone in its settings."
+msgstr "SONiC 全锥形 NAT 全局总开关。开启后，每个区域可在各自设置中单独启用全锥形 NAT。"
+
+msgid "Enable fullcone NAT for this zone. Requires the global Fullcone NAT gate to be enabled in General Settings. Use \"Fullcone protocols\" in Advanced Settings to restrict scope."
+msgstr "为此区域启用全锥形 NAT。需要在常规设置中开启全局全锥形 NAT 总开关。可在高级设置中通过「全锥形协议」限制范围。"
+
+msgid "Fullcone protocols"
+msgstr "全锥形协议"
+
+msgid "Restrict fullcone NAT to these protocols; when empty, all of them use fullcone. Other protocols always use ordinary masquerading. UDP-Lite, SCTP and DCCP also need kernel connection tracking support, which OpenWrt does not enable by default. Recommended: select only UDP for gaming/P2P use cases."
+msgstr "仅对所选协议使用全锥形 NAT，留空则以上协议全部使用。其他协议始终使用普通的 IP 动态伪装。UDP-Lite、SCTP 和 DCCP 还需要内核为其开启连接跟踪，OpenWrt 默认未开启。建议：游戏和 P2P 场景下仅选择 UDP。"
+
+msgid "All of the above"
+msgstr "以上全部"
+# END openwrt-sonic-fullcone
+PO
+fi
+
+# feeds 指向本地目录，避免 update 覆盖补丁
+python3 - "$LUCI_LOCAL" <<'PY'
+import pathlib, sys
+p = pathlib.Path("feeds.conf.default")
+out = []
+for line in p.read_text().splitlines():
+    if line.startswith("src-git luci ") or line.startswith("src-link luci "):
+        out.append("src-link luci " + sys.argv[1])
+    else:
+        out.append(line)
+p.write_text("\n".join(out) + "\n")
+print("[sonic] feeds.conf.default: luci -> src-link")
+PY
+
+# 自检：补丁确实能打到当前这份 zones.js（只 dry-run，不改源文件，
+# 保持 git 工作区干净，供后续 feeds 处理）
+( cd "$LUCI_FW" && patch -p1 --dry-run --batch --fuzz=2 \
+    -i patches/001-add-fullcone-options.patch ) || {
+    echo "[sonic] LuCI patch does not apply to zones.js" >&2; exit 1; }
+echo "[sonic] LuCI: global gate + zone switch + 5-protocol selector ready"
 
 # libnftnl 补丁改了 src/Makefile.am，需要 autoreconf（ImmortalWrt 已带则跳过）
 python3 - <<'PY'
@@ -324,8 +488,29 @@ grep -qF '+	option fullcone		1' "$FW4CFG" || { echo "[sonic] 002 patch missing f
 grep -qF 'option flow_offloading	1' "$FW4CFG" || { echo "[sonic] 002 patch missing SFO default" >&2; exit 1; }
 grep -qF 'option flow_offloading_hw	1' "$FW4CFG" || { echo "[sonic] 002 patch missing HFO/WED default" >&2; exit 1; }
 if grep -qF 'option fullcone6' "$FW4CFG"; then echo "[sonic] 002 patch must not add fullcone6" >&2; exit 1; fi
+# 5 个协议必须显式列出，LuCI 才会显示 5 个勾选（留空虽等价但看不出来）
+for p in tcp udp udplite sctp dccp; do
+    grep -qF "+	list fullcone_proto '$p'" "$FW4CFG" || {
+        echo "[sonic] 002 patch missing fullcone_proto $p" >&2; exit 1; }
+done
 [ ! -e package/network/utils/fullconenat ] || { echo "[sonic] built-in fullconenat still present" >&2; exit 1; }
 [ ! -e package/network/utils/fullconenat-nft ] || { echo "[sonic] built-in fullconenat-nft still present" >&2; exit 1; }
+
+# LuCI 界面：总开关必须无条件显示、zone 开关与 5 协议控件齐备
+LP="$LUCI_FW/patches/001-add-fullcone-options.patch"
+[ -f "$LP" ] || { echo "[sonic] missing LuCI patch" >&2; exit 1; }
+grep -qF "hasSystemFeature('fullcone')" "$LP" || { echo "[sonic] LuCI patch must remove feature gate" >&2; exit 1; }
+grep -qF "form.Flag, 'fullcone', _('Fullcone NAT')" "$LP" || { echo "[sonic] LuCI patch missing global gate" >&2; exit 1; }
+grep -qF "s.taboption('general', form.Flag, 'fullcone'" "$LP" || { echo "[sonic] LuCI patch missing zone switch" >&2; exit 1; }
+grep -qF "form.MultiValue, 'fullcone_proto'" "$LP" || { echo "[sonic] LuCI patch missing protocol selector" >&2; exit 1; }
+for p in tcp udp udplite sctp dccp; do
+    grep -qF "o.value('$p'" "$LP" || { echo "[sonic] LuCI patch missing protocol $p" >&2; exit 1; }
+done
+# 只看 '+' 新增行：补丁里 '-' 删除行本身含有旧的 fullcone6，不能误判
+if grep -qE "^\+.*'fullcone6'" "$LP"; then echo "[sonic] LuCI patch must not add fullcone6" >&2; exit 1; fi
+grep -q '^src-link luci ' feeds.conf.default || { echo "[sonic] luci feed not pinned to local src-link" >&2; exit 1; }
+[ -f "$ZH_PO" ] && grep -qF '# BEGIN openwrt-sonic-fullcone' "$ZH_PO" || {
+    echo "[sonic] missing zh_Hans fullcone translations" >&2; exit 1; }
 
 # 默认开启必须同时具备两级开关，且不得关闭 offload/WED
 UCID=package/base-files/files/etc/uci-defaults/99-sonic-fullcone
