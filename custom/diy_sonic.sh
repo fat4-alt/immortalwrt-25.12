@@ -57,18 +57,8 @@ sh -n "$NET" || { echo "[p5] 02_network syntax check failed" >&2; exit 1; }
 echo "[p5] injected from $SRC : dts + filogic.mk + 02_network"
 
 
-
-# =====================================================================
 # 用 openwrt-sonic-fullcone 替换 ImmortalWrt 25.12 自带的 fullconenat
-# 本文件之外不改仓库任何文件；以下动作都发生在云编译时的源码树/工作区。
-#
-# 排障开关：把下面一行的 1 改成 0，本脚本就等价于仓库原版 diy.sh
-# （只做 P5 机型注入，完全不碰 fullcone）。刷一版基线固件对比：
-#   - 基线也起不来 -> 问题在这个仓库的机型注入 / workflow / 刷机方式，
-#     与 sonic 无关，不要再在 fullcone 上找原因；
-#   - 基线能起来、加了 sonic 才起不来 -> 才是 sonic 引入的，看串口日志。
-# workflow 的 env 里也能加 SONIC=0 覆盖，无需改文件。
-# =====================================================================
+
 SONIC="${SONIC:-1}"
 if [ "$SONIC" != "1" ]; then
     echo "[sonic] disabled (SONIC=$SONIC) — stock P5 injection only"
@@ -119,8 +109,7 @@ if "+iptables-mod-fullconenat" in s:
 PY
 
 # 0.config 里被旧依赖自动选中的 kmod-nft-fullcone 已不存在；
-# 仅清理本次构建工作区的副本，仓库内的 custom/0.config 不变。
-# 用 Python 原地改写而非 sed -i，避免部分 runner 上的属主/权限告警。
+
 CFG="$GITHUB_WORKSPACE/custom/0.config"
 python3 - "$CFG" <<'PY'
 import pathlib, sys
@@ -135,9 +124,7 @@ if p.is_file():
 PY
 
 # ---- 2. 落地 sonic 补丁 ----------------------------------------------
-# 不叠加 sonic 的 LuCI 补丁：ImmortalWrt 的 luci fork 已在 zones.js 里自带
-# fullcone 全局开关，两者改同一文件会冲突；默认开启由下面的 uci-defaults
-# 完成，不依赖 LuCI 界面。
+
 echo "[sonic] apply patches ..."
 KVERS=""
 for f in include/kernel-[0-9]*; do
@@ -183,30 +170,7 @@ cp -f "$S"/firewall/firewall4/001-sonic-fullcone.patch \
 cp -f "$S"/firewall/firewall3/001-sonic-fullcone.patch \
       package/network/config/firewall/patches/
 
-# 关键点：ImmortalWrt 自带的 001-firewall4-add-support-for-fullcone-nat.patch
-# 不只是一份 fullcone 补丁，它还往 root/etc/config/firewall 的 defaults 段
-# 写死了这四行基线默认值：
-#     option flow_offloading      1   （软件加速 SFO，即 flow_offloading_sw）
-#     option flow_offloading_hw   1   （硬件加速 HFO，MTK 上联动 PPE / WED）
-#     option fullcone             1
-#     option fullcone6            0
-# 而 fw4 上游原生配置里这些行一个都没有，fw4.uc 里两个 offload 选项的
-# 默认值都是 "0"。所以「删掉自带补丁换 sonic」如果不把前两行补回来，
-# 等于顺手把 SFO / HFO / WED 全关了——这是上一版的错误，必须修。
-#
-# sonic 的 fw4 补丁只改 ruleset.uc / zone-fullcone.uc / fw4.uc，不碰
-# root/etc/config/firewall。补一个 002（排在 001 之后应用，上下文就是
-# 原生配置）把这些默认值原样写回，并换成 sonic 的两级开关：
-# defaults.fullcone=1（全局总闸）+ wan zone 的 option fullcone 1。
-# fullcone6 不写：sonic 从 zone.fullcone 派生 zone.fullcone6，defaults 里
-# 没有 fullcone6 这个 option，写了只会被 fw4 当未知项警告。
-# 这样编译期就定了，不依赖首启任何脚本。
-#
-# 另外显式列出 fullcone_proto 的 5 个协议。sonic 的语义是「留空 = 全部」，
-# 留空时规则本来就是 tcp/udp/33/132/136 五个（见 README），但 LuCI 的
-# MultiValue 在留空时只显示 placeholder，看起来像没启用。写成 5 行 list
-# 后界面 5 个框都勾上，规则完全等价（fw4.parse_protocol 的 default 分支
-# 会原样保留 udplite/sctp/dccp 名字，再由 l4proto 转成协议号）。
+
 cat > package/network/config/firewall4/patches/002-sonic-fullcone-default-on.patch <<'PATCH'
 From: local
 Subject: [PATCH] firewall4: keep SFO/HFO defaults and enable SONiC fullcone
@@ -250,22 +214,7 @@ LuCI shows them checked; equivalent to leaving the list empty.
 PATCH
 
 # ---- 2b. LuCI 界面：sonic fullcone 总开关 + 5 协议选择 -----------------
-# 根因：ImmortalWrt 的 zones.js 把 fullcone 开关包在
-#     if (L.hasSystemFeature('fullcone')) { ... }
-# 里。这个 feature 由 rpcd 探测「独立的 kmod-nft-fullcone」得出；sonic 把
-# fullcone 表达式编进 nft_masq.ko，没有独立模块，探测失败 → 整块被隐藏
-# （里面还带一个 sonic 不认的 fullcone6）。所以单纯叠加 sonic 官方 LuCI
-# 补丁不够，必须先移除这段条件块。下面这份适配补丁做三件事：
-#   1. 无条件的 sonic 全局总开关（替换条件块，去掉 fullcone6）
-#   2. zone 编辑页的 "Fullcone NAT" 复选框（仅 masq=1 时显示）
-#   3. 高级标签的 "Fullcone protocols" 五协议多选
-#
-# 时序难点：workflow 里 ./diy.sh 在 ./scripts/feeds update -a 之前执行，
-# feeds/luci 此时还不存在；直接把补丁预置进去会被 update 的 git clone
-# 覆盖。做法：clone luci 到独立目录 .sonic-luci，把 feeds.conf.default
-# 的 luci 行改成 src-link 指向它。feeds update -a 对 src-link 只做
-# 「rm -rf feeds/luci + ln -s」，绝不改动源目录；feeds install -a 照常
-# 建立符号链接，OpenWrt 构建时自动应用包目录下 patches/*.patch。
+
 LUCI_LOCAL="$(pwd)/.sonic-luci"
 if [ ! -d "$LUCI_LOCAL/.git" ]; then
     echo "[sonic] clone luci feed for firewall UI ..."
@@ -414,27 +363,7 @@ if "PKG_FIXUP:=autoreconf" not in s:
 PY
 
 # ---- 3. 默认开启 sonic fullcone（双保险）------------------------------
-# 主路径是上面那个 002 补丁：编译期把「SFO/HFO 默认开启」和 sonic 两级
-# 开关一起写进镜像里的 /etc/config/firewall，开机即生效，不依赖首启脚本。
-#
-# 下面这份 uci-defaults 只是兜底：刷机保留旧配置、或者旧固件里硬件加速
-# 曾被关掉时，首启再写一次（幂等）。由 /etc/init.d/boot (START=10) 执行，
-# 早于 firewall4 (START=19)，且 kmodloader 已加载 nft_masq.ko，fw4 的
-# nft_try_fullcone() / nft_try_hw_offload() 探测都能通过。
-#
-# 三者与 sonic fullcone 的关系（保持默认开启，不关闭）：
-#   - SFO / HFO 只加速「已建立」的 flow。外部主动连入是新 flow，首包
-#     必然走软件路径经过 dstnat fullcone 规则，反查 nat_by_manip_src 正常；
-#     sonic README 也只提醒「已加速的旧连接会沿用旧 NAT 行为，测试前重启
-#     路由器」，并不要求关闭硬件加速。
-#   - WED 不是 UCI 字段，是 MTK 上由 HFO 联动的 mt7915e wed_enable 模块
-#     参数；diy.sh 不碰 /etc/modules.conf，恢复 HFO 即恢复这条链路。
-#   - 刷机后建议断电重启一次，让 PPE / conntrack 里的旧映射清空。
-#
-# sonic fw4 是两级开关：defaults.fullcone=1 全局总闸 + 每个 masq zone
-# 单独 option fullcone 1，缺一不可。
-# 不改 fw3 的 package/network/config/firewall/files/firewall.config ——
-# 该包未编进固件（0.config 里 firewall4=y），改它不会进镜像。
+
 mkdir -p package/base-files/files/etc/uci-defaults
 cat > package/base-files/files/etc/uci-defaults/99-sonic-fullcone <<'EOF'
 #!/bin/sh
